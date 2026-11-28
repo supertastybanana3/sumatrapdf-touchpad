@@ -1535,6 +1535,7 @@ static MainWindow* CreateMainWindow() {
         delete win;
         return nullptr;
     }
+    DManipAttach(win->hwndCanvas);
 
     if (gShowFrameRate) {
         win->frameRateWnd = new FrameRateWnd();

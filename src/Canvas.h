@@ -12,3 +12,7 @@ extern Kind kNotifAnnotation;
 
 // Timer for mouse wheel smooth scrolling
 constexpr UINT_PTR kSmoothScrollTimerID = 6;
+
+// precision touchpad scrolling via DirectManipulation (touchpad fork)
+void DManipAttach(HWND hwndCanvas);
+void DManipDetach(HWND hwndCanvas);

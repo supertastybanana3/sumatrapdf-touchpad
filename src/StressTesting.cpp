@@ -81,7 +81,15 @@ static void BenchLoadRender(EngineBase* engine, int pagenum) {
     logf("pageload   %3d: %.2f ms\n", pagenum, timeMs);
 
     t = TimeGet();
-    RenderPageArgs args(pagenum, 1.0, 0);
+    // touchpad fork: SUMATRA_BENCH_ZOOM lets the benchmark render at a realistic zoom
+    float benchZoom = 1.0f;
+    if (const char* z = getenv("SUMATRA_BENCH_ZOOM")) {
+        float v = (float)atof(z);
+        if (v > 0.05f && v < 64.f) {
+            benchZoom = v;
+        }
+    }
+    RenderPageArgs args(pagenum, benchZoom, 0);
     RenderedBitmap* rendered = engine->RenderPage(args);
 
     if (!rendered) {

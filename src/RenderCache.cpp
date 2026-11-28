@@ -796,7 +796,16 @@ int RenderCache::PaintTile(HDC hdc, Rect bounds, DisplayModel* dm, int pageNo, T
             ySrc = (int)(ySrc * factor);
             int dxSrc = (int)(bounds.dx * factor);
             int dySrc = (int)(bounds.dy * factor);
+            // touchpad fork: while a re-render at the new zoom is pending, the old bitmap is stretched.
+            // The default BLACKONWHITE mode ANDs dropped pixels when shrinking (text looks bold)
+            // and replicates pixels when enlarging (jagged edges that crawl while pinch-zooming).
+            // HALFTONE averages in both directions.
+            int prevMode = SetStretchBltMode(hdc, HALFTONE);
+            POINT prevOrg;
+            SetBrushOrgEx(hdc, 0, 0, &prevOrg);
             StretchBlt(hdc, xDst, yDst, dxDst, dyDst, bmpDC, xSrc, ySrc, dxSrc, dySrc, SRCCOPY);
+            SetStretchBltMode(hdc, prevMode);
+            SetBrushOrgEx(hdc, prevOrg.x, prevOrg.y, nullptr);
         } else {
             BitBlt(hdc, xDst, yDst, dxDst, dyDst, bmpDC, xSrc, ySrc, SRCCOPY);
         }

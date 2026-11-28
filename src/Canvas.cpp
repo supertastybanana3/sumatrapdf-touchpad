@@ -1978,6 +1978,565 @@ static LRESULT OnGesture(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Precision touchpad scrolling through DirectManipulation (touchpad fork).
+//
+// Windows delivers 1:1 touchpad panning and inertia ("fling") only to apps
+// that hand the touchpad contact over to DirectManipulation. Otherwise the
+// touchpad is turned into legacy WM_MOUSEWHEEL messages, which Sumatra scrolls
+// in 16px line steps.
+//
+// The approach follows Chromium's DirectManipulationHelper (BSD license):
+// a "fake" viewport with MANUALUPDATE, SetContact() for PT_TOUCHPAD pointers
+// on DM_POINTERHITTEST, Update() once per display frame while a manipulation
+// is running, and the deltas of the content transform applied as scroll
+// offsets (or as zoom while pinching).
+// ---------------------------------------------------------------------------
+
+#include <directmanipulation.h>
+#include <dxgi.h>
+#pragma comment(lib, "dxgi.lib")
+
+enum class DManipGesture {
+    None,
+    Scroll,
+    Fling,
+    Pinch
+};
+
+struct DManip;
+
+class DManipHandler : public IDirectManipulationViewportEventHandler,
+                      public IDirectManipulationInteractionEventHandler {
+  public:
+    explicit DManipHandler(DManip* o) : owner(o) {}
+    DManip* owner = nullptr; // cleared when detached
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDirectManipulationViewportEventHandler)) {
+            *ppv = static_cast<IDirectManipulationViewportEventHandler*>(this);
+        } else if (riid == __uuidof(IDirectManipulationInteractionEventHandler)) {
+            *ppv = static_cast<IDirectManipulationInteractionEventHandler*>(this);
+        } else {
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&refs); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        LONG n = InterlockedDecrement(&refs);
+        if (n == 0) {
+            delete this;
+        }
+        return (ULONG)n;
+    }
+
+    IFACEMETHODIMP OnViewportStatusChanged(IDirectManipulationViewport* viewport, DIRECTMANIPULATION_STATUS current,
+                                           DIRECTMANIPULATION_STATUS previous) override;
+    IFACEMETHODIMP OnViewportUpdated(IDirectManipulationViewport*) override { return S_OK; }
+    IFACEMETHODIMP OnContentUpdated(IDirectManipulationViewport* viewport,
+                                    IDirectManipulationContent* content) override;
+    IFACEMETHODIMP OnInteraction(IDirectManipulationViewport2* viewport,
+                                 DIRECTMANIPULATION_INTERACTION_TYPE interaction) override;
+
+  private:
+    LONG refs = 1;
+};
+
+struct DManip {
+    HWND hwnd = nullptr;
+    IDirectManipulationManager* manager = nullptr;
+    IDirectManipulationUpdateManager* updateManager = nullptr;
+    IDirectManipulationViewport* viewport = nullptr;
+    DManipHandler* handler = nullptr;
+    DWORD cookie = 0;
+    int vpDx = 1000;
+    int vpDy = 1000;
+    // content transform seen last time, relative to the start of the gesture
+    float lastScale = 1.f;
+    float lastX = 0.f;
+    float lastY = 0.f;
+    // sub-pixel scroll remainder, so slow movements are not lost
+    float remX = 0.f;
+    float remY = 0.f;
+    DManipGesture gesture = DManipGesture::None;
+    float pinchStartZoom = 0.f;
+    Point pinchPt;
+    // rendering is paused while pinching (the old bitmaps are just stretched),
+    // and resumed once when the fingers are lifted
+    DisplayModel* pausedDm = nullptr;
+    // frame ticks: on while a manipulation runs, plus a few frames after it ends
+    bool interacting = false;
+    int tailFrames = 0;
+    volatile LONG ticking = 0;
+    volatile LONG tickPending = 0;
+};
+
+constexpr int kMaxDManips = 32;
+static DManip* gDManips[kMaxDManips];
+static SRWLOCK gDManipLock = SRWLOCK_INIT;
+static UINT gDManipTickMsg = 0;
+static HANDLE gDManipWake = nullptr;
+static HANDLE gDManipThread = nullptr;
+
+static DManip* DManipFind(HWND hwnd) {
+    // only the UI thread adds/removes entries, so no lock is needed for reading here
+    for (DManip* d : gDManips) {
+        if (d && d->hwnd == hwnd) {
+            return d;
+        }
+    }
+    return nullptr;
+}
+
+static bool DManipFloatEq(float f1, float f2) {
+    const float eps = 0.00001f;
+    return fabsf(f1 - f2) < eps * std::max(std::max(fabsf(f1), fabsf(f2)), eps);
+}
+
+static double DManipNowMs() {
+    static LARGE_INTEGER freq{};
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+// Background thread: once per display refresh, post a tick message to every canvas
+// with a running manipulation. The UI thread then calls IDirectManipulationUpdateManager::Update().
+static DWORD WINAPI DManipTickThread(void*) {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) {
+        timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    IDXGIFactory1* factory = nullptr;
+    IDXGIOutput* output = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (SUCCEEDED(factory->EnumAdapters1(0, &adapter))) {
+            adapter->EnumOutputs(0, &output);
+            adapter->Release();
+        }
+    }
+    double frameMs = 1000.0 / 60.0;
+    {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+            frameMs = 1000.0 / (double)dm.dmDisplayFrequency;
+        }
+    }
+    int vblankMisses = 0;
+    for (;;) {
+        bool any = false;
+        AcquireSRWLockShared(&gDManipLock);
+        for (DManip* d : gDManips) {
+            if (d && d->ticking) {
+                any = true;
+                if (InterlockedExchange(&d->tickPending, 1) == 0) {
+                    PostMessageW(d->hwnd, gDManipTickMsg, 0, 0);
+                }
+            }
+        }
+        ReleaseSRWLockShared(&gDManipLock);
+        if (!any) {
+            WaitForSingleObject(gDManipWake, INFINITE);
+            continue;
+        }
+        // wait for the next vertical blank; fall back to a timer if that doesn't work
+        double t0 = DManipNowMs();
+        bool waited = false;
+        if (output && vblankMisses < 10) {
+            HRESULT hr = output->WaitForVBlank();
+            double dt = DManipNowMs() - t0;
+            if (SUCCEEDED(hr) && dt > 2.0) {
+                waited = true;
+                vblankMisses = 0;
+            } else {
+                vblankMisses++;
+            }
+        }
+        if (!waited) {
+            double left = frameMs - (DManipNowMs() - t0);
+            if (left > 0.5 && timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(left * 10000.0);
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, INFINITE);
+            } else if (left > 0.5) {
+                Sleep((DWORD)left);
+            }
+        }
+    }
+}
+
+static void DManipStartTicking(DManip* d) {
+    d->interacting = true;
+    d->tailFrames = 0;
+    if (InterlockedExchange(&d->ticking, 1) == 0) {
+        SetEvent(gDManipWake);
+    }
+}
+
+static void DManipStopTicking(DManip* d) {
+    // keep updating for a few more frames so that the viewport reset is processed
+    d->interacting = false;
+    d->tailFrames = 6;
+}
+
+static MainWindow* DManipWin(DManip* d) {
+    MainWindow* win = FindMainWindowByHwnd(d->hwnd);
+    if (!win || !IsMainWindowValid(win) || win->isBeingClosed) {
+        return nullptr;
+    }
+    return win;
+}
+
+static void DManipApplyScroll(DManip* d, float dx, float dy) {
+    MainWindow* win = DManipWin(d);
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return;
+    }
+    // the content moved by (dx, dy), so the view moves the other way
+    d->remX -= dx;
+    d->remY -= dy;
+    int ix = (int)d->remX;
+    int iy = (int)d->remY;
+    d->remX -= (float)ix;
+    d->remY -= (float)iy;
+    if (ix == 0 && iy == 0) {
+        return;
+    }
+    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
+    if (iy != 0 && dm->NeedVScroll()) {
+        dm->ScrollYBy(iy, false);
+    }
+    if (ix != 0 && dm->NeedHScroll()) {
+        dm->ScrollXBy(ix);
+    }
+    win->scrollTargetY = dm->yOffset();
+}
+
+static void DManipBeginPinch(DManip* d) {
+    MainWindow* win = DManipWin(d);
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    if (!dm) {
+        d->pinchStartZoom = 0.f;
+        return;
+    }
+    d->pinchStartZoom = win->ctrl->GetZoomVirtual(true);
+    d->pinchPt = HwndGetCursorPos(d->hwnd);
+    // re-rendering at every intermediate zoom makes sharp and stretched frames alternate,
+    // which shimmers; like iOS, only stretch while pinching and render once at the end
+    // (queued requests are dropped by the render thread while paused; CancelRendering()
+    // would block the UI thread until the current render finishes)
+    if (!dm->pauseRendering) {
+        dm->pauseRendering = true;
+        d->pausedDm = dm;
+    }
+}
+
+static void DManipEndPinch(DManip* d) {
+    DisplayModel* dm = d->pausedDm;
+    if (!dm) {
+        return;
+    }
+    d->pausedDm = nullptr;
+    MainWindow* win = DManipWin(d);
+    // only touch the DisplayModel if it's still the one shown (it can't have been freed then)
+    if (!win || win->AsFixed() != dm) {
+        return;
+    }
+    dm->pauseRendering = false;
+    dm->RenderVisibleParts();
+    ScheduleRepaint(win, 0);
+}
+
+static void DManipApplyPinch(DManip* d, float scale) {
+    MainWindow* win = DManipWin(d);
+    if (!win || !win->AsFixed() || d->pinchStartZoom <= 0.f) {
+        return;
+    }
+    float newZoom = limitValue(d->pinchStartZoom * scale, kZoomMin, kZoomMax);
+    float currZoom = win->ctrl->GetZoomVirtual(true);
+    // rendering is paused while pinching, so a zoom step only re-lays out and stretches
+    if (currZoom > 0.f && fabsf(newZoom / currZoom - 1.f) < 0.005f) {
+        return;
+    }
+    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
+    SmartZoom(win, newZoom, &d->pinchPt, false);
+}
+
+IFACEMETHODIMP DManipHandler::OnViewportStatusChanged(IDirectManipulationViewport* viewport,
+                                                      DIRECTMANIPULATION_STATUS current,
+                                                      DIRECTMANIPULATION_STATUS previous) {
+    DManip* d = owner;
+    if (!d || !viewport || current == previous) {
+        return S_OK;
+    }
+    if (current == DIRECTMANIPULATION_INERTIA) {
+        if (previous == DIRECTMANIPULATION_RUNNING && d->gesture == DManipGesture::Scroll) {
+            d->gesture = DManipGesture::Fling;
+        }
+        return S_OK;
+    }
+    if (current == DIRECTMANIPULATION_RUNNING) {
+        // fingers touched down again during a fling: start a new sequence
+        if (previous == DIRECTMANIPULATION_INERTIA) {
+            d->gesture = DManipGesture::None;
+        }
+        return S_OK;
+    }
+    if (current != DIRECTMANIPULATION_READY) {
+        return S_OK;
+    }
+    DManipEndPinch(d);
+    // gesture finished: bring the content transform back to identity
+    bool needReset = d->lastScale != 1.f || d->lastX != 0.f || d->lastY != 0.f;
+    d->lastScale = 1.f;
+    d->lastX = 0.f;
+    d->lastY = 0.f;
+    d->remX = 0.f;
+    d->remY = 0.f;
+    d->gesture = DManipGesture::None;
+    d->pinchStartZoom = 0.f;
+    if (needReset) {
+        viewport->ZoomToRect(0.f, 0.f, (float)d->vpDx, (float)d->vpDy, FALSE);
+    }
+    return S_OK;
+}
+
+IFACEMETHODIMP DManipHandler::OnContentUpdated(IDirectManipulationViewport*, IDirectManipulationContent* content) {
+    DManip* d = owner;
+    if (!d || !content) {
+        return S_OK;
+    }
+    float xf[6]{};
+    HRESULT hr = content->GetContentTransform(xf, ARRAYSIZE(xf));
+    if (FAILED(hr)) {
+        return hr;
+    }
+    float scale = xf[0];
+    float x = xf[4];
+    float y = xf[5];
+    if (scale == 0.f) {
+        return S_OK;
+    }
+    if (DManipFloatEq(scale, d->lastScale) && x == d->lastX && y == d->lastY) {
+        return S_OK;
+    }
+    if (DManipFloatEq(scale, 1.f)) {
+        if (d->gesture == DManipGesture::None) {
+            d->gesture = DManipGesture::Scroll;
+        }
+    } else if (d->gesture != DManipGesture::Pinch) {
+        // a pinch may start with a few scroll updates
+        d->gesture = DManipGesture::Pinch;
+        DManipBeginPinch(d);
+    }
+    if (d->gesture == DManipGesture::Scroll || d->gesture == DManipGesture::Fling) {
+        DManipApplyScroll(d, x - d->lastX, y - d->lastY);
+    } else if (d->gesture == DManipGesture::Pinch) {
+        DManipApplyPinch(d, scale);
+    }
+    d->lastScale = scale;
+    d->lastX = x;
+    d->lastY = y;
+    return S_OK;
+}
+
+IFACEMETHODIMP DManipHandler::OnInteraction(IDirectManipulationViewport2*,
+                                            DIRECTMANIPULATION_INTERACTION_TYPE interaction) {
+    DManip* d = owner;
+    if (!d) {
+        return S_OK;
+    }
+    if (interaction == DIRECTMANIPULATION_INTERACTION_BEGIN) {
+        DManipStartTicking(d);
+    } else if (interaction == DIRECTMANIPULATION_INTERACTION_END) {
+        DManipEndPinch(d);
+        DManipStopTicking(d);
+    }
+    return S_OK;
+}
+
+static void DManipRelease(DManip* d) {
+    if (d->handler) {
+        d->handler->owner = nullptr;
+    }
+    if (d->viewport) {
+        d->viewport->Stop();
+        if (d->cookie) {
+            d->viewport->RemoveEventHandler(d->cookie);
+        }
+        d->viewport->Abandon();
+        d->viewport->Release();
+    }
+    if (d->manager) {
+        d->manager->Deactivate(d->hwnd);
+        d->manager->Release();
+    }
+    if (d->updateManager) {
+        d->updateManager->Release();
+    }
+    if (d->handler) {
+        d->handler->Release();
+    }
+    delete d;
+}
+
+void DManipAttach(HWND hwnd) {
+    if (!hwnd || DManipFind(hwnd)) {
+        return;
+    }
+    if (!gDManipTickMsg) {
+        gDManipTickMsg = RegisterWindowMessageW(L"SumatraPDF_DManipTick");
+    }
+    auto d = new DManip();
+    d->hwnd = hwnd;
+    HRESULT hr =
+        CoCreateInstance(__uuidof(DirectManipulationManager), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d->manager));
+    if (SUCCEEDED(hr)) {
+        hr = d->manager->GetUpdateManager(IID_PPV_ARGS(&d->updateManager));
+    }
+    if (SUCCEEDED(hr)) {
+        hr = d->manager->CreateViewport(nullptr, hwnd, IID_PPV_ARGS(&d->viewport));
+    }
+    if (SUCCEEDED(hr)) {
+        DIRECTMANIPULATION_CONFIGURATION cfg =
+            DIRECTMANIPULATION_CONFIGURATION_INTERACTION | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X |
+            DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA |
+            DIRECTMANIPULATION_CONFIGURATION_RAILS_X | DIRECTMANIPULATION_CONFIGURATION_RAILS_Y |
+            DIRECTMANIPULATION_CONFIGURATION_SCALING;
+        hr = d->viewport->ActivateConfiguration(cfg);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = d->viewport->SetViewportOptions(DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE);
+    }
+    if (SUCCEEDED(hr)) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        if (rc.right > 0 && rc.bottom > 0) {
+            d->vpDx = rc.right;
+            d->vpDy = rc.bottom;
+        }
+        RECT vp = {0, 0, d->vpDx, d->vpDy};
+        hr = d->viewport->SetViewportRect(&vp);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = d->manager->Activate(hwnd);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = d->viewport->Enable();
+    }
+    if (SUCCEEDED(hr)) {
+        d->handler = new DManipHandler(d);
+        hr = d->viewport->AddEventHandler(hwnd, d->handler, &d->cookie);
+    }
+    if (FAILED(hr)) {
+        logf("DManipAttach: DirectManipulation setup failed: 0x%x\n", (unsigned)hr);
+        DManipRelease(d);
+        return;
+    }
+    d->updateManager->Update(nullptr);
+
+    bool added = false;
+    AcquireSRWLockExclusive(&gDManipLock);
+    for (DManip*& slot : gDManips) {
+        if (!slot) {
+            slot = d;
+            added = true;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&gDManipLock);
+    if (!added) {
+        DManipRelease(d);
+        return;
+    }
+    if (!gDManipThread) {
+        gDManipWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        gDManipThread = CreateThread(nullptr, 0, DManipTickThread, nullptr, 0, nullptr);
+    }
+}
+
+void DManipDetach(HWND hwnd) {
+    DManip* d = nullptr;
+    AcquireSRWLockExclusive(&gDManipLock);
+    for (DManip*& slot : gDManips) {
+        if (slot && slot->hwnd == hwnd) {
+            d = slot;
+            slot = nullptr;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&gDManipLock);
+    if (d) {
+        DManipRelease(d);
+    }
+}
+
+static void DManipOnSize(HWND hwnd, int dx, int dy) {
+    DManip* d = DManipFind(hwnd);
+    if (!d || dx <= 0 || dy <= 0 || (dx == d->vpDx && dy == d->vpDy)) {
+        return;
+    }
+    d->vpDx = dx;
+    d->vpDy = dy;
+    d->viewport->Stop();
+    RECT vp = {0, 0, dx, dy};
+    d->viewport->SetViewportRect(&vp);
+}
+
+// returns true if the touchpad contact was handed to DirectManipulation
+static bool DManipOnPointerHitTest(MainWindow* win, HWND hwnd, WPARAM wp) {
+    DManip* d = DManipFind(hwnd);
+    if (!d) {
+        return false;
+    }
+    UINT32 pointerId = GET_POINTERID_WPARAM(wp);
+    POINTER_INPUT_TYPE type = PT_POINTER;
+    if (!GetPointerType(pointerId, &type) || type != PT_TOUCHPAD) {
+        return false;
+    }
+    // non-continuous layouts flip pages on the wheel; keep the old behavior there
+    DisplayModel* dm = win->AsFixed();
+    if (!dm || !IsContinuous(dm->GetDisplayMode()) || win->presentation != PM_DISABLED) {
+        return false;
+    }
+    if (FAILED(d->viewport->SetContact(pointerId))) {
+        return false;
+    }
+    DManipStartTicking(d);
+    return true;
+}
+
+static void DManipOnTick(HWND hwnd) {
+    DManip* d = DManipFind(hwnd);
+    if (!d) {
+        return;
+    }
+    InterlockedExchange(&d->tickPending, 0);
+    d->updateManager->Update(nullptr);
+    if (!d->interacting) {
+        if (d->tailFrames > 0) {
+            d->tailFrames--;
+        } else {
+            // safety net: never leave rendering paused
+            DManipEndPinch(d);
+            InterlockedExchange(&d->ticking, 0);
+        }
+    }
+}
+
 static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // DbgLogMsg("canvas:", hwnd, msg, wp, lp);
 
@@ -2073,6 +2632,12 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
 
         case WM_GESTURE:
             return OnGesture(win, msg, wp, lp);
+
+        case DM_POINTERHITTEST:
+            if (DManipOnPointerHitTest(win, hwnd, wp)) {
+                return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
 
         case WM_NCPAINT: {
             if (gGlobalPrefs->fixedPageUI.hideScrollbars) {
@@ -2322,7 +2887,15 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // messages that don't require win
 
     MainWindow* win = FindMainWindowByHwnd(hwnd);
+    if (gDManipTickMsg && msg == gDManipTickMsg) {
+        DManipOnTick(hwnd);
+        return 0;
+    }
     switch (msg) {
+        case WM_DESTROY:
+            DManipDetach(hwnd);
+            return DefWindowProc(hwnd, msg, wp, lp);
+
         case WM_DROPFILES:
             ReportIf(lp != 0 && lp != 1);
             OnDropFiles(win, (HDROP)wp, !lp);
@@ -2346,6 +2919,7 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_SIZE:
+            DManipOnSize(hwnd, LOWORD(lp), HIWORD(lp));
             if (!IsIconic(win->hwndFrame)) {
                 win->UpdateCanvasSize();
             }

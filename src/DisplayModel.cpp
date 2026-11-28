@@ -1135,6 +1135,16 @@ void DisplayModel::RenderVisibleParts() {
                 cb->RequestRendering(lastVisiblePage + 2);
             }
         }
+        // touchpad fork: in continuous layout also prerender a second page ahead/behind,
+        // so that fast touchpad flings don't run into blank pages
+        if (IsSingle(GetDisplayMode()) && IsContinuous(GetDisplayMode())) {
+            if (firstVisiblePage > 2) {
+                cb->RequestRendering(firstVisiblePage - 2);
+            }
+            if (lastVisiblePage + 2 <= PageCount()) {
+                cb->RequestRendering(lastVisiblePage + 2);
+            }
+        }
         if (firstVisiblePage > 1) {
             cb->RequestRendering(firstVisiblePage - 1);
         }
