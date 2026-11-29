@@ -16,7 +16,7 @@ Stock SumatraPDF receives touchpad input as mouse-wheel messages, so two-finger 
 
 - **Two-finger scrolling follows your fingers 1:1**, instead of moving in 16px line steps.
 - **Flick to scroll with inertia.** Lift your fingers mid-swipe and the document keeps gliding and slows down.
-- **Pinch to zoom follows your fingers.** While pinching, the pages that are already rendered are only stretched; they are re-rendered once when you lift your fingers. This avoids the shimmer caused by sharp and stretched frames alternating.
+- **Pinch to zoom follows your fingers at the display's frame rate.** Like on iOS, while pinching only a snapshot of the window is stretched, which takes a few milliseconds per frame; re-zooming the document itself took 10 to 25 ms per step in our measurements, more than one frame at 60 Hz. When you zoom out, the pages that come into view are drawn at their new positions from whatever bitmaps of them are cached. The document is re-zoomed for real when you pause, when the snapshot is stretched too far, and when you lift your fingers.
 - **Stretched pages look right while waiting for a re-render.** They are scaled with `HALFTONE` instead of the default `BLACKONWHITE`, which made text look bold for a moment after zooming out and gave jagged edges when zooming in.
 - **Two pages are prerendered ahead and behind** (instead of one) in continuous layouts, so fast flings run into fewer blank pages. This helps with large scanned books.
 
@@ -33,7 +33,11 @@ The exe is not code-signed, so Windows SmartScreen may warn on first run.
 
 Touchpad contacts are handed to [DirectManipulation](https://learn.microsoft.com/en-us/windows/win32/directmanipulation/direct-manipulation-portal): on `DM_POINTERHITTEST`, a `PT_TOUCHPAD` pointer is given to a viewport with `DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE`, the viewport is updated once per vertical blank while a manipulation runs, and the changes of the content transform are applied as scroll offsets (or as zoom while pinching). This is the same approach Chromium uses in its `DirectManipulationHelper`.
 
-The code is in `src/Canvas.cpp` (search for `DirectManipulation`), with small changes in `src/DisplayModel.cpp` (prerendering), `src/RenderCache.cpp` (stretch mode) and `src/SumatraPDF.cpp` (attaching to the canvas window). The second commit in this repository contains all the changes; the first one is the unmodified SumatraPDF 3.6.1 source.
+While pinching, `DManipPaintVisual()` paints a stretched snapshot of the last real frame instead of the document, and `RenderCache::PaintStalePage()` fills in the pages around it when zooming out. During a pinch, `DisplayModel::pinchZooming` limits rendering to pages that have no bitmap at all.
+
+The code is in `src/Canvas.cpp` (search for `DManip`), with smaller changes in `src/DisplayModel.cpp` (prerendering), `src/RenderCache.cpp` (stretch mode, stale pages, rendering while pinching) and `src/SumatraPDF.cpp` (attaching to the canvas window).
+
+To debug, create an empty file named `dmanip-debug` next to `SumatraPDF.exe`; DirectManipulation events and timings are then logged to `dmanip_log.txt` in the same folder. The first commit in this repository is the unmodified SumatraPDF 3.6.1 source; the later commits contain all the changes.
 
 `SumatraPDF.exe -bench <file> <pages>` renders at zoom 1.0 by default; set the environment variable `SUMATRA_BENCH_ZOOM` to benchmark another zoom.
 
@@ -59,7 +63,7 @@ Windows 用の軽い PDF ビューア SumatraPDF 3.6.1 を改造して、高精�
 
 - 2本指のスクロールが指に1:1で付いてくる（本家は16pxずつ進む）
 - 払うと慣性で流れて、だんだん止まる（慣性スクロール）
-- ピンチで拡大縮小。指を離したあとに1回だけ描き直すので、ちらつかない
+- ピンチで拡大縮小。iOS と同じく、ピンチ中は画面の絵を伸び縮みさせるだけなので、画面のコマ数どおりに滑らかに付いてくる。縮めたときに見えてくるページも、残っている絵で描く。指を止めたり離したりすると、くっきり描き直す
 - 描き直しを待つ間の仮の表示で、文字が太ったりギザギザしたりしない
 - 連続表示では前後2ページを先に描いておく。自炊した重いスキャン PDF でも白いページが出にくい
 

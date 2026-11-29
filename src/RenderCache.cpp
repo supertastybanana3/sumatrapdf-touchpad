@@ -444,6 +444,58 @@ void RenderCache::RequestRendering(DisplayModel* dm, int pageNo) {
     }
 }
 
+// touchpad fork: used while pinch-zooming to show pages that are outside of the snapshot of the
+// window. Paints whatever bitmaps of the page are cached (any zoom, any tile, lowest resolution
+// first) stretched into pageRect. Speed matters more than quality here. Returns false if nothing
+// is cached for the page.
+bool RenderCache::PaintStalePage(HDC hdc, DisplayModel* dm, int pageNo, Rect pageRect) {
+    int rotation = NormalizeRotation(dm->GetRotation());
+    if (rotation != 0 || pageRect.dx <= 0 || pageRect.dy <= 0) {
+        return false;
+    }
+    ScopedCritSec scope(&cacheAccess);
+    BitmapCacheEntry* found[MAX_BITMAPS_CACHED];
+    int n = 0;
+    for (int i = 0; i < cacheCount; i++) {
+        BitmapCacheEntry* e = cache[i];
+        if (e->dm == dm && e->pageNo == pageNo && e->rotation == rotation && e->bitmap && e->bitmap->GetBitmap()) {
+            found[n++] = e;
+        }
+    }
+    if (n == 0) {
+        return false;
+    }
+    // lowest resolution first, so that sharper tiles end up on top
+    for (int i = 1; i < n; i++) {
+        for (int j = i; j > 0 && found[j - 1]->tile.res > found[j]->tile.res; j--) {
+            std::swap(found[j - 1], found[j]);
+        }
+    }
+    HDC bmpDC = CreateCompatibleDC(hdc);
+    if (!bmpDC) {
+        return false;
+    }
+    int prevMode = SetStretchBltMode(hdc, COLORONCOLOR);
+    for (int i = 0; i < n; i++) {
+        BitmapCacheEntry* e = found[i];
+        int res = (e->tile.res == INVALID_TILE_RES) ? 0 : e->tile.res;
+        int row = res == 0 ? 0 : e->tile.row;
+        int col = res == 0 ? 0 : e->tile.col;
+        long long cnt = 1LL << res;
+        int x0 = pageRect.x + (int)(pageRect.dx * col / cnt);
+        int x1 = pageRect.x + (int)(pageRect.dx * (col + 1) / cnt);
+        int y0 = pageRect.y + (int)(pageRect.dy * row / cnt);
+        int y1 = pageRect.y + (int)(pageRect.dy * (row + 1) / cnt);
+        Size sz = e->bitmap->GetSize();
+        HGDIOBJ prevBmp = SelectObject(bmpDC, e->bitmap->GetBitmap());
+        StretchBlt(hdc, x0, y0, x1 - x0, y1 - y0, bmpDC, 0, 0, sz.dx, sz.dy, SRCCOPY);
+        SelectObject(bmpDC, prevBmp);
+    }
+    SetStretchBltMode(hdc, prevMode);
+    DeleteDC(bmpDC);
+    return true;
+}
+
 /* Render a bitmap for page <pageNo> in <dm>. */
 void RenderCache::RequestRendering(DisplayModel* dm, int pageNo, TilePosition tile, bool clearQueueForPage) {
     logvf("RenderCache::RequestRendering: pageNo %d\n", pageNo);
@@ -455,6 +507,18 @@ void RenderCache::RequestRendering(DisplayModel* dm, int pageNo, TilePosition ti
 
     int rotation = NormalizeRotation(dm->GetRotation());
     float zoom = dm->GetZoomReal(pageNo);
+
+    // touchpad fork: while pinch-zooming, pages that already have a bitmap are only stretched
+    // (re-rendering them at every intermediate zoom shimmers), but pages that came into view
+    // without any bitmap are rendered once; a render in progress is left to finish
+    if (dm->pinchZooming) {
+        if (Exists(dm, pageNo, rotation)) {
+            return;
+        }
+        if (curReq && curReq->pageNo == pageNo && curReq->dm == dm) {
+            return;
+        }
+    }
 
     if (curReq && (curReq->pageNo == pageNo) && (curReq->dm == dm) && (curReq->tile == tile)) {
         if ((curReq->zoom == zoom) && (curReq->rotation == rotation)) {

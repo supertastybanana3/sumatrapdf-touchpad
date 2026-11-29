@@ -142,6 +142,8 @@ struct RenderCache {
     BitmapCacheEntry* Find(DisplayModel* dm, int pageNo, int rotation, float zoom = kInvalidZoom,
                            TilePosition* tile = nullptr);
     bool DropCacheEntry(BitmapCacheEntry* entry);
+    // touchpad fork: paints the cached bitmaps of a page (any zoom, any tile) into pageRect
+    bool PaintStalePage(HDC hdc, DisplayModel* dm, int pageNo, Rect pageRect);
     void FreePage(DisplayModel* dm, int pageNo, TilePosition* tile = nullptr);
     void FreeNotVisible();
 

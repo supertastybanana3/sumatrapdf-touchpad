@@ -1382,6 +1382,9 @@ static bool DrawDocument(MainWindow* win, HDC hdc, RECT* rcArea) {
     return shouldPaint;
 }
 
+// touchpad fork: while pinch-zooming, paints a stretched snapshot instead of the document
+static bool DManipPaintVisual(MainWindow* win, HDC hdc);
+
 static void OnPaintDocument(MainWindow* win) {
     auto t = TimeGet();
     PAINTSTRUCT ps;
@@ -1395,6 +1398,9 @@ static void OnPaintDocument(MainWindow* win) {
             FillRect(hdc, &ps.rcPaint, GetStockBrush(WHITE_BRUSH));
             break;
         default:
+            if (DManipPaintVisual(win, hdc)) {
+                break;
+            }
             bool shouldPaint = DrawDocument(win, win->buffer->GetDC(), &ps.rcPaint);
             if (!gNoFlickerRender || shouldPaint) {
                 win->buffer->Flush(hdc);
@@ -2070,6 +2076,18 @@ struct DManip {
     // rendering is paused while pinching (the old bitmaps are just stretched),
     // and resumed once when the fingers are lifted
     DisplayModel* pausedDm = nullptr;
+    // while pinching, a snapshot of the last real frame is stretched around pinchPt, and the
+    // (expensive) zoom of the document is only applied now and then and when the fingers lift
+    bool visualActive = false;
+    HDC snapDC = nullptr;
+    HBITMAP snapBmp = nullptr;
+    HGDIOBJ snapPrevBmp = nullptr;
+    int snapDx = 0;
+    int snapDy = 0;
+    float snapZoom = 0.f;
+    float targetZoom = 0.f;
+    double lastCommitMs = 0;
+    double lastPinchMs = 0;
     // frame ticks: on while a manipulation runs, plus a few frames after it ends
     bool interacting = false;
     int tailFrames = 0;
@@ -2099,6 +2117,11 @@ static bool DManipFloatEq(float f1, float f2) {
     return fabsf(f1 - f2) < eps * std::max(std::max(fabsf(f1), fabsf(f2)), eps);
 }
 
+static FILE* gDManipLog = nullptr;
+
+// debug aid: if a file named "dmanip-debug" exists next to the exe, log the manipulation events
+static void DManipLog(const char* fmt, ...);
+
 static double DManipNowMs() {
     static LARGE_INTEGER freq{};
     if (freq.QuadPart == 0) {
@@ -2107,6 +2130,19 @@ static double DManipNowMs() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+static void DManipLog(const char* fmt, ...) {
+    if (!gDManipLog) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    fprintf(gDManipLog, "%10.1f ", DManipNowMs());
+    vfprintf(gDManipLog, fmt, args);
+    fputc('\n', gDManipLog);
+    fflush(gDManipLog);
+    va_end(args);
 }
 
 // Background thread: once per display refresh, post a tick message to every canvas
@@ -2225,6 +2261,140 @@ static void DManipApplyScroll(DManip* d, float dx, float dy) {
     win->scrollTargetY = dm->yOffset();
 }
 
+static void DManipFreeSnapshot(DManip* d) {
+    d->visualActive = false;
+    if (d->snapDC) {
+        SelectObject(d->snapDC, d->snapPrevBmp);
+        DeleteDC(d->snapDC);
+        d->snapDC = nullptr;
+    }
+    if (d->snapBmp) {
+        DeleteObject(d->snapBmp);
+        d->snapBmp = nullptr;
+    }
+    d->snapDx = d->snapDy = 0;
+}
+
+// copies the last painted frame from the canvas double buffer
+static bool DManipTakeSnapshot(DManip* d, MainWindow* win) {
+    if (!win->buffer) {
+        return false;
+    }
+    Rect rc = ClientRect(win->hwndCanvas);
+    if (rc.dx <= 0 || rc.dy <= 0) {
+        return false;
+    }
+    if (!d->snapDC || d->snapDx != rc.dx || d->snapDy != rc.dy) {
+        DManipFreeSnapshot(d);
+        HDC hdcWin = GetDC(win->hwndCanvas);
+        d->snapDC = CreateCompatibleDC(hdcWin);
+        d->snapBmp = CreateCompatibleBitmap(hdcWin, rc.dx, rc.dy);
+        ReleaseDC(win->hwndCanvas, hdcWin);
+        if (!d->snapDC || !d->snapBmp) {
+            DManipFreeSnapshot(d);
+            return false;
+        }
+        d->snapPrevBmp = SelectObject(d->snapDC, d->snapBmp);
+        d->snapDx = rc.dx;
+        d->snapDy = rc.dy;
+    }
+    return BitBlt(d->snapDC, 0, 0, rc.dx, rc.dy, win->buffer->GetDC(), 0, 0, SRCCOPY);
+}
+
+static bool DManipPaintVisual(MainWindow* win, HDC hdc) {
+    DManip* d = DManipFind(win->hwndCanvas);
+    if (!d || !d->visualActive || !d->snapDC || d->snapZoom <= 0.f || !win->buffer) {
+        return false;
+    }
+    double t0 = gDManipLog ? DManipNowMs() : 0;
+    HDC buf = win->buffer->GetDC();
+    float s = d->targetZoom / d->snapZoom;
+    Point pt = d->pinchPt;
+    int x = (int)floorf(pt.x - pt.x * s + 0.5f);
+    int y = (int)floorf(pt.y - pt.y * s + 0.5f);
+    int dx = (int)floorf(d->snapDx * s + 0.5f);
+    int dy = (int)floorf(d->snapDy * s + 0.5f);
+    if (s < 1.f) {
+        // the shrunk snapshot doesn't cover the window. Around it, draw the pages where they'll
+        // be at the new zoom, from whatever bitmaps of them are cached (pages with nothing cached
+        // get a blank sheet and a render request)
+        AutoDeleteBrush brush = CreateSolidBrush(ThemeMainWindowBackgroundColor());
+        RECT all = {0, 0, d->snapDx, d->snapDy};
+        FillRect(buf, &all, brush);
+        DisplayModel* dm = win->AsFixed();
+        if (dm) {
+            COLORREF pageBg = WIN_COL_WHITE;
+            ThemeDocumentColors(pageBg);
+            AutoDeleteBrush pageBrush = CreateSolidBrush(pageBg);
+            Rect vp = dm->GetViewPort();
+            int nPages = dm->PageCount();
+            int requested = 0;
+            for (int pageNo = 1; pageNo <= nPages; pageNo++) {
+                PageInfo* pi = dm->GetPageInfo(pageNo);
+                if (!pi || !pi->shown) {
+                    continue;
+                }
+                // position in the last real frame, then scaled around the pinch point
+                float px = (float)(pi->pos.x - vp.x);
+                float py = (float)(pi->pos.y - vp.y);
+                Rect r;
+                r.x = (int)floorf(pt.x + (px - pt.x) * s + 0.5f);
+                r.y = (int)floorf(pt.y + (py - pt.y) * s + 0.5f);
+                r.dx = (int)floorf(pi->pos.dx * s + 0.5f);
+                r.dy = (int)floorf(pi->pos.dy * s + 0.5f);
+                if (r.dx <= 0 || r.dy <= 0 || r.x >= d->snapDx || r.y >= d->snapDy || r.x + r.dx <= 0 ||
+                    r.y + r.dy <= 0) {
+                    continue;
+                }
+                RECT rc = {r.x, r.y, r.x + r.dx, r.y + r.dy};
+                FillRect(buf, &rc, pageBrush);
+                if (!gRenderCache->PaintStalePage(buf, dm, pageNo, r) && requested < 4) {
+                    gRenderCache->RequestRendering(dm, pageNo);
+                    requested++;
+                }
+            }
+        }
+    }
+    int prevMode = SetStretchBltMode(buf, HALFTONE);
+    POINT prevOrg;
+    SetBrushOrgEx(buf, 0, 0, &prevOrg);
+    StretchBlt(buf, x, y, dx, dy, d->snapDC, 0, 0, d->snapDx, d->snapDy, SRCCOPY);
+    SetStretchBltMode(buf, prevMode);
+    SetBrushOrgEx(buf, prevOrg.x, prevOrg.y, nullptr);
+    win->buffer->Flush(hdc);
+    DManipLog("  visual paint s=%.3f (%.1f ms)", s, gDManipLog ? DManipNowMs() - t0 : 0);
+    return true;
+}
+
+// applies targetZoom to the document; unless it's the final one, paints the real frame
+// right away and uses it as the new snapshot
+static void DManipCommitZoom(DManip* d, MainWindow* win, bool final) {
+    double t0 = gDManipLog ? DManipNowMs() : 0;
+    d->visualActive = false;
+    float currZoom = win->ctrl->GetZoomVirtual(true);
+    float z = d->targetZoom;
+    if (z > 0.f && currZoom > 0.f && fabsf(z / currZoom - 1.f) >= 0.001f) {
+        KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
+        if (final) {
+            SmartZoom(win, z, &d->pinchPt, false);
+        } else {
+            win->ctrl->SetZoomVirtual(z, &d->pinchPt);
+        }
+    }
+    if (!final) {
+        RedrawWindow(win->hwndCanvas, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        if (DManipTakeSnapshot(d, win)) {
+            d->snapZoom = win->ctrl->GetZoomVirtual(true);
+            d->visualActive = true;
+        }
+        d->lastCommitMs = DManipNowMs();
+    } else {
+        DManipFreeSnapshot(d);
+    }
+    DManipLog("  commit%s %.2f -> %.2f (%.1f ms)", final ? " final" : "", currZoom, z,
+              gDManipLog ? DManipNowMs() - t0 : 0);
+}
+
 static void DManipBeginPinch(DManip* d) {
     MainWindow* win = DManipWin(d);
     DisplayModel* dm = win ? win->AsFixed() : nullptr;
@@ -2234,14 +2404,20 @@ static void DManipBeginPinch(DManip* d) {
     }
     d->pinchStartZoom = win->ctrl->GetZoomVirtual(true);
     d->pinchPt = HwndGetCursorPos(d->hwnd);
+    d->targetZoom = d->pinchStartZoom;
+    if (DManipTakeSnapshot(d, win)) {
+        d->snapZoom = d->pinchStartZoom;
+        d->visualActive = true;
+    }
+    d->lastCommitMs = DManipNowMs();
     // re-rendering at every intermediate zoom makes sharp and stretched frames alternate,
     // which shimmers; like iOS, only stretch while pinching and render once at the end
-    // (queued requests are dropped by the render thread while paused; CancelRendering()
-    // would block the UI thread until the current render finishes)
-    if (!dm->pauseRendering) {
-        dm->pauseRendering = true;
+    // (pages that come into view without any bitmap are still rendered, see RenderCache)
+    if (!dm->pinchZooming) {
+        dm->pinchZooming = true;
         d->pausedDm = dm;
     }
+    DManipLog("pinch begin zoom=%.2f pt=%d,%d", d->pinchStartZoom, d->pinchPt.x, d->pinchPt.y);
 }
 
 static void DManipEndPinch(DManip* d) {
@@ -2253,11 +2429,14 @@ static void DManipEndPinch(DManip* d) {
     MainWindow* win = DManipWin(d);
     // only touch the DisplayModel if it's still the one shown (it can't have been freed then)
     if (!win || win->AsFixed() != dm) {
+        DManipFreeSnapshot(d);
         return;
     }
-    dm->pauseRendering = false;
+    DManipCommitZoom(d, win, true);
+    dm->pinchZooming = false;
     dm->RenderVisibleParts();
     ScheduleRepaint(win, 0);
+    DManipLog("pinch end zoom=%.2f", win->ctrl->GetZoomVirtual(true));
 }
 
 static void DManipApplyPinch(DManip* d, float scale) {
@@ -2266,13 +2445,27 @@ static void DManipApplyPinch(DManip* d, float scale) {
         return;
     }
     float newZoom = limitValue(d->pinchStartZoom * scale, kZoomMin, kZoomMax);
+    d->targetZoom = newZoom;
+    d->lastPinchMs = DManipNowMs();
+    if (d->visualActive) {
+        // only stretch the snapshot; re-zoom the document when the shrunk snapshot leaves a
+        // visible empty border around it, or when it got too blurry (enlarged a lot)
+        float s = newZoom / d->snapZoom;
+        if ((s < 0.8f || s > 1.8f) && DManipNowMs() - d->lastCommitMs >= 120.0) {
+            DManipCommitZoom(d, win, false);
+        } else {
+            InvalidateRect(win->hwndCanvas, nullptr, FALSE);
+        }
+        return;
+    }
     float currZoom = win->ctrl->GetZoomVirtual(true);
-    // rendering is paused while pinching, so a zoom step only re-lays out and stretches
     if (currZoom > 0.f && fabsf(newZoom / currZoom - 1.f) < 0.005f) {
         return;
     }
     KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
+    double t0 = gDManipLog ? DManipNowMs() : 0;
     SmartZoom(win, newZoom, &d->pinchPt, false);
+    DManipLog("  zoom %.2f -> %.2f (%.1f ms)", currZoom, newZoom, gDManipLog ? DManipNowMs() - t0 : 0);
 }
 
 IFACEMETHODIMP DManipHandler::OnViewportStatusChanged(IDirectManipulationViewport* viewport,
@@ -2282,6 +2475,7 @@ IFACEMETHODIMP DManipHandler::OnViewportStatusChanged(IDirectManipulationViewpor
     if (!d || !viewport || current == previous) {
         return S_OK;
     }
+    DManipLog("status %d -> %d", (int)previous, (int)current);
     if (current == DIRECTMANIPULATION_INERTIA) {
         if (previous == DIRECTMANIPULATION_RUNNING && d->gesture == DManipGesture::Scroll) {
             d->gesture = DManipGesture::Fling;
@@ -2333,6 +2527,7 @@ IFACEMETHODIMP DManipHandler::OnContentUpdated(IDirectManipulationViewport*, IDi
     if (DManipFloatEq(scale, d->lastScale) && x == d->lastX && y == d->lastY) {
         return S_OK;
     }
+    DManipLog("content scale=%.4f x=%.1f y=%.1f gesture=%d", scale, x, y, (int)d->gesture);
     if (DManipFloatEq(scale, 1.f)) {
         if (d->gesture == DManipGesture::None) {
             d->gesture = DManipGesture::Scroll;
@@ -2359,6 +2554,7 @@ IFACEMETHODIMP DManipHandler::OnInteraction(IDirectManipulationViewport2*,
     if (!d) {
         return S_OK;
     }
+    DManipLog("interaction %d", (int)interaction);
     if (interaction == DIRECTMANIPULATION_INTERACTION_BEGIN) {
         DManipStartTicking(d);
     } else if (interaction == DIRECTMANIPULATION_INTERACTION_END) {
@@ -2369,6 +2565,7 @@ IFACEMETHODIMP DManipHandler::OnInteraction(IDirectManipulationViewport2*,
 }
 
 static void DManipRelease(DManip* d) {
+    DManipFreeSnapshot(d);
     if (d->handler) {
         d->handler->owner = nullptr;
     }
@@ -2432,7 +2629,22 @@ void DManipAttach(HWND hwnd) {
         hr = d->viewport->SetViewportRect(&vp);
     }
     if (SUCCEEDED(hr)) {
+        // the default zoom boundaries may hold back pinching in; we only use the scale as a
+        // relative factor, so allow a wide range
+        IDirectManipulationPrimaryContent* content = nullptr;
+        if (SUCCEEDED(d->viewport->GetPrimaryContent(IID_PPV_ARGS(&content)))) {
+            content->SetZoomBoundaries(0.05f, 50.f);
+            content->Release();
+        }
         hr = d->manager->Activate(hwnd);
+    }
+    if (!gDManipLog) {
+        TempStr marker = path::JoinTemp(GetSelfExeDirTemp(), "dmanip-debug");
+        if (file::Exists(marker)) {
+            TempStr logPath = path::JoinTemp(GetSelfExeDirTemp(), "dmanip_log.txt");
+            gDManipLog = fopen(logPath, "a");
+            DManipLog("--- log start");
+        }
     }
     if (SUCCEEDED(hr)) {
         hr = d->viewport->Enable();
@@ -2515,6 +2727,7 @@ static bool DManipOnPointerHitTest(MainWindow* win, HWND hwnd, WPARAM wp) {
     if (FAILED(d->viewport->SetContact(pointerId))) {
         return false;
     }
+    DManipLog("hittest: SetContact pointer %u", pointerId);
     DManipStartTicking(d);
     return true;
 }
@@ -2526,6 +2739,18 @@ static void DManipOnTick(HWND hwnd) {
     }
     InterlockedExchange(&d->tickPending, 0);
     d->updateManager->Update(nullptr);
+    // fingers resting during a pinch: re-zoom for real, which fills the empty border around a
+    // shrunk snapshot and sharpens an enlarged one
+    if (d->visualActive && d->snapZoom > 0.f) {
+        double now = DManipNowMs();
+        float s = d->targetZoom / d->snapZoom;
+        if (fabsf(s - 1.f) > 0.02f && now - d->lastPinchMs > 80.0 && now - d->lastCommitMs > 120.0) {
+            MainWindow* win = DManipWin(d);
+            if (win && win->AsFixed()) {
+                DManipCommitZoom(d, win, false);
+            }
+        }
+    }
     if (!d->interacting) {
         if (d->tailFrames > 0) {
             d->tailFrames--;
