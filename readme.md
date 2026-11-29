@@ -17,6 +17,7 @@ Stock SumatraPDF receives touchpad input as mouse-wheel messages, so two-finger 
 - **Two-finger scrolling follows your fingers 1:1**, instead of moving in 16px line steps.
 - **Flick to scroll with inertia.** Lift your fingers mid-swipe and the document keeps gliding and slows down.
 - **Pinch to zoom follows your fingers at the display's frame rate.** Like on iOS, while pinching only a snapshot of the window is stretched, which takes a few milliseconds per frame; re-zooming the document itself took 10 to 25 ms per step in our measurements, more than one frame at 60 Hz. When you zoom out, the pages that come into view are drawn at their new positions from whatever bitmaps of them are cached. The document is re-zoomed for real when you pause, when the snapshot is stretched too far, and when you lift your fingers.
+- **Pinching past the edges springs back, like on iOS.** The point under your fingers stays under your fingers, even where SumatraPDF would center a page that is narrower than the window, stop at the end of the document, or stop at the zoom limits (past the limits, with growing resistance). When you lift your fingers, the page animates back to where SumatraPDF puts it, instead of jumping there in the middle of the gesture.
 - **Stretched pages look right while waiting for a re-render.** They are scaled with `HALFTONE` instead of the default `BLACKONWHITE`, which made text look bold for a moment after zooming out and gave jagged edges when zooming in.
 - **Two pages are prerendered ahead and behind** (instead of one) in continuous layouts, so fast flings run into fewer blank pages. This helps with large scanned books.
 
@@ -64,6 +65,7 @@ Windows 用の軽い PDF ビューア SumatraPDF 3.6.1 を改造して、高精�
 - 2本指のスクロールが指に1:1で付いてくる（本家は16pxずつ進む）
 - 払うと慣性で流れて、だんだん止まる（慣性スクロール）
 - ピンチで拡大縮小。iOS と同じく、ピンチ中は画面の絵を伸び縮みさせるだけなので、画面のコマ数どおりに滑らかに付いてくる。縮めたときに見えてくるページも、残っている絵で描く。指を止めたり離したりすると、くっきり描き直す
+- 端で行き過ぎて戻る。ピンチ中は、ページの真ん中寄せ・文書の端・拡大縮小の限界を越えても指に付いてきて（限界の外は抵抗つき）、指を離すと本来の位置へアニメーションで戻る
 - 描き直しを待つ間の仮の表示で、文字が太ったりギザギザしたりしない
 - 連続表示では前後2ページを先に描いておく。自炊した重いスキャン PDF でも白いページが出にくい
 
