@@ -2092,6 +2092,8 @@ struct DManip {
     PointF anchor;
     // layout the snapshot was taken with
     Rect snapViewPort;
+    // bounding box of all pages in the snapshot (screen coordinates)
+    RectF snapPages;
     // after the fingers are lifted, animate from their zoom and position to the real layout
     bool animActive = false;
     double animStartMs = 0;
@@ -2331,13 +2333,64 @@ static bool DManipSnapshotRealFrame(DManip* d, MainWindow* win) {
     }
     d->snapZoom = win->ctrl->GetZoomVirtual(true);
     d->snapViewPort = dm->GetViewPort();
+    float l = 0, t = 0, r = 0, b = 0;
+    bool first = true;
+    int nPages = dm->PageCount();
+    for (int pageNo = 1; pageNo <= nPages; pageNo++) {
+        PageInfo* pi = dm->GetPageInfo(pageNo);
+        if (!pi || !pi->shown) {
+            continue;
+        }
+        float x0 = (float)(pi->pos.x - d->snapViewPort.x);
+        float y0 = (float)(pi->pos.y - d->snapViewPort.y);
+        float x1 = x0 + pi->pos.dx;
+        float y1 = y0 + pi->pos.dy;
+        if (first) {
+            l = x0, t = y0, r = x1, b = y1;
+            first = false;
+        } else {
+            l = std::min(l, x0), t = std::min(t, y0), r = std::max(r, x1), b = std::max(b, y1);
+        }
+    }
+    d->snapPages = RectF(l, t, r - l, b - t);
     return true;
+}
+
+// with TouchpadPinchOvershoot = false, keep the stretched snapshot where the document would be laid
+// out at this zoom: centered when it's smaller than the window, otherwise not past its ends
+// (mirrors DisplayModel::Relayout() and the scroll limits)
+static void DManipConstrainToLayout(DManip* d, DisplayModel* dm, PointF A, PointF& P, float k) {
+    if (d->snapPages.dx <= 0 || d->snapPages.dy <= 0) {
+        return;
+    }
+    WindowMargin m = dm->GetEngine()->IsImageCollection() ? gGlobalPrefs->comicBookUI.windowMargin
+                                                          : gGlobalPrefs->fixedPageUI.windowMargin;
+    float W = (float)d->snapDx;
+    float H = (float)d->snapDy;
+    float l = P.x + (d->snapPages.x - A.x) * k - m.left;
+    float r = P.x + (d->snapPages.x + d->snapPages.dx - A.x) * k + m.right;
+    float t = P.y + (d->snapPages.y - A.y) * k - m.top;
+    float b = P.y + (d->snapPages.y + d->snapPages.dy - A.y) * k + m.bottom;
+    if (r - l <= W) {
+        P.x += (W - (r - l)) / 2.f - l;
+    } else if (l > 0.f) {
+        P.x -= l;
+    } else if (r < W) {
+        P.x += W - r;
+    }
+    if (b - t <= H) {
+        P.y += (H - (b - t)) / 2.f - t;
+    } else if (t > 0.f) {
+        P.y -= t;
+    } else if (b < H) {
+        P.y += H - b;
+    }
 }
 
 constexpr double kDManipSpringBackMs = 180.0;
 
 // where the snapshot goes on screen: its point `anchor` lands on `dest`, and it's scaled by `k`
-static void DManipVisualTransform(DManip* d, PointF& anchor, PointF& dest, float& k) {
+static void DManipVisualTransform(DManip* d, DisplayModel* dm, PointF& anchor, PointF& dest, float& k) {
     anchor = d->anchor;
     if (d->animActive) {
         // spring back from where the fingers left the page to the real layout
@@ -2352,6 +2405,9 @@ static void DManipVisualTransform(DManip* d, PointF& anchor, PointF& dest, float
     k = d->targetZoom / d->snapZoom;
     dest.x = (float)d->pinchPt.x;
     dest.y = (float)d->pinchPt.y;
+    if (!gGlobalPrefs->touchpadPinchOvershoot) {
+        DManipConstrainToLayout(d, dm, anchor, dest, k);
+    }
 }
 
 static bool DManipPaintVisual(MainWindow* win, HDC hdc) {
@@ -2371,7 +2427,7 @@ static bool DManipPaintVisual(MainWindow* win, HDC hdc) {
     HDC buf = win->buffer->GetDC();
     PointF A, P;
     float k = 1.f;
-    DManipVisualTransform(d, A, P, k);
+    DManipVisualTransform(d, dm, A, P, k);
     int x = (int)floorf(P.x - A.x * k + 0.5f);
     int y = (int)floorf(P.y - A.y * k + 0.5f);
     int dx = (int)floorf(d->snapDx * k + 0.5f);
@@ -2488,8 +2544,10 @@ static void DManipCommitZoom(DManip* d, MainWindow* win, bool final) {
         d->animK0 = visualZoom / d->snapZoom;
         d->animP0.x = (float)d->pinchPt.x;
         d->animP0.y = (float)d->pinchPt.y;
-        bool needsAnim = fabsf(d->animK0 - 1.f) > 0.005f || fabsf(d->animP0.x - d->anchor.x) >= 1.f ||
-                         fabsf(d->animP0.y - d->anchor.y) >= 1.f;
+        // without overshoot the page already is where it's laid out
+        bool needsAnim = gGlobalPrefs->touchpadPinchOvershoot &&
+                         (fabsf(d->animK0 - 1.f) > 0.005f || fabsf(d->animP0.x - d->anchor.x) >= 1.f ||
+                          fabsf(d->animP0.y - d->anchor.y) >= 1.f);
         if (needsAnim) {
             d->animActive = true;
             d->animStartMs = DManipNowMs();
@@ -2570,7 +2628,9 @@ static void DManipApplyPinch(DManip* d, float scale) {
     if (!win || !win->AsFixed() || d->pinchStartZoom <= 0.f) {
         return;
     }
-    float newZoom = DManipRubberBandZoom(d->pinchStartZoom * scale);
+    float newZoom = d->pinchStartZoom * scale;
+    newZoom =
+        gGlobalPrefs->touchpadPinchOvershoot ? DManipRubberBandZoom(newZoom) : limitValue(newZoom, kZoomMin, kZoomMax);
     d->targetZoom = newZoom;
     d->lastPinchMs = DManipNowMs();
     if (d->visualActive) {

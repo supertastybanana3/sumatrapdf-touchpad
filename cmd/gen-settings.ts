@@ -692,6 +692,12 @@ const globalPrefs: Field[] = [
     "3.6",
   ),
   mkField(
+    "TouchpadPinchOvershoot",
+    Bool,
+    true,
+    "if true, while pinch-zooming with a precision touchpad the page can move past where it's laid out (off-center, past the end of the document or past the zoom limits) and springs back when the fingers are lifted. If false, the page stays where it's laid out (touchpad fork)",
+  ),
+  mkField(
     "PreventSleepInFullscreen",
     Bool,
     true,
